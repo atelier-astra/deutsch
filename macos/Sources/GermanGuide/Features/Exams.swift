@@ -1,0 +1,484 @@
+import SwiftUI
+
+/// A paused timer stores remaining seconds; a running timer stores its absolute deadline.
+struct ExamTimer: Codable, Equatable {
+    var end: Date? = nil
+    var remaining: TimeInterval
+    func seconds(at date: Date = Date()) -> TimeInterval {
+        max(0, end.map { $0.timeIntervalSince(date) } ?? remaining)
+    }
+}
+
+private typealias Object = [String: Any]
+private func object(_ value: Any?) -> Object { value as? Object ?? [:] }
+private func objects(_ value: Any?) -> [Object] { value as? [Object] ?? [] }
+private func text(_ value: Any?) -> String { value as? String ?? "" }
+private func strings(_ value: Any?) -> [String] { value as? [String] ?? [] }
+private func contentObject(_ data: Data) -> Object { object(try? JSONSerialization.jsonObject(with: data)) }
+
+/// Retain a clear keyboard cue while suppressing the system focus effect.
+private struct ExamFocus: ViewModifier {
+    let palette: StudioPalette
+    @FocusState private var focused: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .focused($focused)
+            .focusEffectDisabled()
+            .overlay {
+                RoundedRectangle(cornerRadius: 4)
+                    .strokeBorder(focused ? palette.amber : .clear, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+private extension View {
+    func examFocus(_ palette: StudioPalette) -> some View {
+        modifier(ExamFocus(palette: palette))
+    }
+}
+
+private struct ExamHeader: View {
+    let eyebrow: String
+    let title: String
+    let description: String
+    let palette: StudioPalette
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(eyebrow.uppercased()).font(.system(size: 9, weight: .semibold, design: .monospaced)).tracking(1.25).foregroundStyle(palette.inkTertiary)
+            Text(title).font(.system(size: 29, design: .serif)).foregroundStyle(palette.inkPrimary)
+            Text(description).font(.system(size: 12, design: .serif)).italic().foregroundStyle(palette.inkSecondary).fixedSize(horizontal: false, vertical: true)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// A compact, ruled index, shared by the study and mock workspaces.
+private struct ExamSegments<Value: Hashable>: View {
+    let title: String
+    let options: [(Value, String)]
+    @Binding var selected: Value
+    let palette: StudioPalette
+    @FocusState private var focusedValue: Value?
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(options.indices, id: \.self) { index in
+                let item = options[index]
+                if index > 0 { Rectangle().fill(palette.hairline).frame(width: 0.75, height: 20) }
+                Button { selected = item.0 } label: {
+                    Text(item.1).font(.system(size: 11, weight: selected == item.0 ? .semibold : .medium))
+                        .foregroundStyle(selected == item.0 ? palette.ctaInk : palette.inkSecondary)
+                        .padding(.horizontal, 12).frame(height: 29).contentShape(Rectangle())
+                        .background(selected == item.0 ? palette.ctaFill : .clear)
+                }.buttonStyle(.plain).focused($focusedValue, equals: item.0).focusEffectDisabled()
+                 .overlay { RoundedRectangle(cornerRadius: 4).strokeBorder(focusedValue == item.0 ? palette.amber : .clear, lineWidth: 1.5).allowsHitTesting(false) }
+                 .accessibilityLabel("\(title): \(item.1)")
+                 .accessibilityAddTraits(selected == item.0 ? .isSelected : [])
+            }
+        }.background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 5))
+         .clipShape(RoundedRectangle(cornerRadius: 5))
+         .overlay(RoundedRectangle(cornerRadius: 5).stroke(palette.hairlineStrong, lineWidth: 0.75).allowsHitTesting(false))
+         .onMoveCommand { direction in
+             guard let current = focusedValue, let index = options.firstIndex(where: { $0.0 == current }) else { return }
+             let next: Int
+             switch direction {
+             case .left: next = max(0, index - 1)
+             case .right: next = min(options.count - 1, index + 1)
+             default: return
+             }
+             selected = options[next].0
+             focusedValue = options[next].0
+         }
+    }
+}
+
+private struct ExamActionStyle: ButtonStyle {
+    let palette: StudioPalette
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.font(.system(size: 11, weight: .medium))
+            .foregroundStyle(palette.inkPrimary).padding(.horizontal, 10).padding(.vertical, 6)
+            .background(palette.surfaceSubtle, in: RoundedRectangle(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(palette.hairlineStrong, lineWidth: 0.75))
+            .opacity(configuration.isPressed ? 0.75 : 1)
+    }
+}
+
+/// Playback is always generated by the selected macOS voice. Pressing either
+/// playback control restarts the clip, so replay does not depend on hidden state.
+private struct ExamAudioControls: View {
+    let clip: String
+    let palette: StudioPalette
+    let speak: (String) -> Void
+    @EnvironmentObject private var store: StudyStore
+    var body: some View {
+        HStack(spacing: 7) {
+            Button("Play / replay", systemImage: "speaker.wave.2") { speak(clip) }
+                .buttonStyle(ExamActionStyle(palette: palette)).examFocus(palette)
+                .help("Play or replay with the selected synthetic voice")
+            Button("Slower", systemImage: "tortoise") { store.speak(clip, rate: 0.8) }
+                .buttonStyle(ExamActionStyle(palette: palette)).examFocus(palette)
+                .help("Replay more slowly with the selected synthetic voice")
+            Button("Stop", systemImage: "stop.fill") { store.stopSpeech() }
+                .buttonStyle(ExamActionStyle(palette: palette)).examFocus(palette)
+                .help("Stop speech")
+        }.accessibilityElement(children: .contain)
+    }
+}
+
+private struct ExamSection: ViewModifier {
+    let palette: StudioPalette
+    func body(content: Content) -> some View {
+        content.frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 12)
+            .overlay(alignment: .bottom) { Rectangle().fill(palette.hairline).frame(height: 1) }
+    }
+}
+
+private struct ExamQuestion: View {
+    let question: String
+    let reviewContext: String
+    let options: [String]
+    let correct: Int
+    let explanation: String
+    let key: String
+    let showReview: Bool
+    let level: String
+    let source: String
+    let queueIncorrect: Bool
+    @Binding var answers: [String: Int]
+    let palette: StudioPalette
+    @EnvironmentObject private var store: StudyStore
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(question).font(.system(size: 13, weight: .semibold)).foregroundStyle(palette.inkPrimary)
+            ForEach(options.indices, id: \.self) { index in
+                Button {
+                    if queueIncorrect && index != correct && options.indices.contains(correct) {
+                        let reviewPrompt = reviewContext.isEmpty ? question : "\(reviewContext)\n\n\(question)"
+                        store.recordAnswer(id: key, selected: index, correct: correct, prompt: reviewPrompt,
+                                           options: options, explanation: explanation, level: level, source: source)
+                    } else {
+                        answers[key] = index
+                    }
+                } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 9) {
+                        Image(systemName: answers[key] == index ? "largecircle.fill.circle" : "circle")
+                            .foregroundStyle(answers[key] == index ? palette.amber : palette.inkSecondary)
+                        Text(options[index]).font(.system(size: 12)).foregroundStyle(palette.inkPrimary)
+                    }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .examFocus(palette)
+                    .accessibilityLabel("\(options[index]), \(answers[key] == index ? "selected" : "not selected")")
+            }
+            if showReview, correct >= 0, correct < options.count {
+                Text("\(answers[key] == nil ? "Not answered." : answers[key] == correct ? "Correct." : "Review this one.") Answer: \(options[correct]). \(explanation)")
+                    .font(.callout).foregroundStyle(answers[key] == correct ? palette.sage : palette.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }.padding(.vertical, 6)
+    }
+}
+
+struct ExamPreparationView: View {
+    let data: Data
+    @Binding var level: String
+    @Binding var answers: [String: Int]
+    @Binding var drafts: [String: String]
+    let palette: StudioPalette
+    let speak: (String) -> Void
+    @State private var skill = "plan"
+    private let skills = ["plan", "reading", "listening", "workshop", "writing", "speaking"]
+    private var root: Object { contentObject(data) }
+    private var items: [Object] { objects(object(object(root["exam"])[level])[skill]) }
+    private var workshop: [Object] { objects(object(root["listening"])[level]) }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 15) {
+                ExamHeader(eyebrow: "Examination studio · \(level)", title: "Exam preparation", description: "Reading, listening, writing and speaking, at your own pace.", palette: palette)
+                HStack(spacing: 10) {
+                    ExamSegments(title: "Level", options: [("A1", "A1"), ("A2", "A2")], selected: $level, palette: palette)
+                    ExamSegments(title: "Skill", options: skills.map { ($0, $0 == "workshop" ? "Workshop" : $0 == "plan" ? "Study plan" : $0.capitalized) }, selected: $skill, palette: palette)
+                    Spacer(minLength: 0)
+                }
+            }.padding(.horizontal, 28).padding(.top, 26).padding(.bottom, 18)
+            Rectangle().fill(palette.hairline).frame(height: 0.75)
+            ScrollView(showsIndicators: false) {
+              VStack(alignment: .leading, spacing: 12) {
+                Text("Independent practice · Device-generated speech differs from official recordings.")
+                    .font(.system(size: 11, design: .serif)).italic().foregroundStyle(palette.inkSecondary)
+                if skill == "plan" {
+                    studyPlan
+                } else if skill == "workshop" {
+                    ForEach(workshop.indices, id: \.self) { index in workshopItem(workshop[index], index: index) }
+                } else {
+                    ForEach(items.indices, id: \.self) { index in examItem(items[index], index: index) }
+                }
+              }.font(.system(size: 13)).foregroundStyle(palette.inkPrimary)
+               .padding(.horizontal, 28).padding(.vertical, 18).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+    private var studyPlan: some View {
+        let weeks = level == "A1" ? [
+            ("Start speaking", "Greetings, personal details, pronunciation, numbers and the present tense."),
+            ("Build sentences", "Articles, word order, questions, accusative and everyday vocabulary."),
+            ("Practise situations", "Shopping, appointments, short messages and simple listening."),
+            ("Bring it together", "Practise all four skills, review mistakes and try an official sample exam.")
+        ] : [
+            ("Review the basics", "Revisit A1 articles, present tense, questions, numbers and common phrases."),
+            ("Talk about the past", "Practise Perfekt with haben and sein, separable verbs and modal verbs."),
+            ("Connect your ideas", "Practise dative, prepositions, weil and dass; write short messages."),
+            ("Bring it together", "Practise all four skills, review mistakes and try an official sample exam.")
+        ]
+        let tips = [
+            ("Listening · Hören", "Read the question first. Listen for names, numbers, negatives and changes of plan."),
+            ("Reading · Lesen", "Read the task first, then check the relevant notice for dates, conditions and negatives."),
+            ("Writing · Schreiben", "Cover every requested point; check your greeting, verbs, capitals and closing."),
+            ("Speaking · Sprechen", "Practise aloud with a partner; ask follow-up questions and respond naturally.")
+        ]
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Your \(level) study route").font(.system(size: 21, design: .serif))
+            Text("Use this flexible four-week outline at your own pace. Each stage is a guide, not a deadline.").foregroundStyle(palette.inkSecondary)
+            ForEach(weeks.indices, id: \.self) { index in
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("WEEK \(index + 1)  /  \(weeks[index].0)").font(.system(size: 11, weight: .semibold, design: .monospaced)).foregroundStyle(palette.inkPrimary)
+                    Text(weeks[index].1).foregroundStyle(palette.inkSecondary)
+                }.modifier(ExamSection(palette: palette))
+            }
+            Text("A repeatable study session").font(.system(size: 18, design: .serif))
+            Text("5 min · review words and sounds   /   10 min · read or listen   /   10 min · write or speak   /   5 min · review a mistake")
+                .foregroundStyle(palette.inkSecondary)
+            Text("Approach each section").font(.system(size: 18, design: .serif)).padding(.top, 8)
+            ForEach(tips.indices, id: \.self) { index in
+                VStack(alignment: .leading, spacing: 5) { Text(tips[index].0).fontWeight(.medium); Text(tips[index].1).foregroundStyle(palette.inkSecondary) }
+                    .modifier(ExamSection(palette: palette))
+            }
+            Text("Use your exam provider’s official materials for the exact format and recordings.").foregroundStyle(palette.inkSecondary)
+            HStack {
+                Link("Goethe A1 sample", destination: URL(string: "https://www.goethe.de/en/spr/prf/ueb/pa1.html")!)
+                Link("Goethe A2 sample", destination: URL(string: "https://www.goethe.de/en/spr/prf/ueb/pa2.html")!)
+                Link("telc A1", destination: URL(string: "https://www.telc.net/en/language-examinations/certificate-exams/german/start-german1-telc-german-a1/")!)
+                Link("telc A2", destination: URL(string: "https://www.telc.net/en/language-examinations/certificate-exams/german/start-german-2-telc-german-a2/")!)
+            }.font(.callout)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    @ViewBuilder private func examItem(_ item: Object, index: Int) -> some View {
+        let key = "exam-\(level)-\(skill)-\(text(item["id"]))"
+        VStack(alignment: .leading, spacing: 10) {
+            Text(text(item["title"]).isEmpty ? "\(skill.capitalized) · \(index + 1)" : text(item["title"]))
+                .font(.system(size: 18, design: .serif)).foregroundStyle(palette.inkPrimary)
+            if !text(item["scenario"]).isEmpty { Text(text(item["scenario"])) }
+            if !text(item["text"]).isEmpty { Text(text(item["text"])).textSelection(.enabled) }
+            if !text(item["audio"]).isEmpty {
+                ExamAudioControls(clip: text(item["audio"]), palette: palette, speak: speak)
+                DisclosureGroup("Transcript") { Text(text(item["audio"])).textSelection(.enabled) }
+            }
+            if !text(item["translation"]).isEmpty {
+                DisclosureGroup("Translation") { Text(text(item["translation"])) }
+            }
+            if !text(item["q"]).isEmpty {
+                ExamQuestion(question: text(item["q"]), reviewContext: text(item["text"]).isEmpty ? text(item["audio"]) : text(item["text"]), options: strings(item["options"]), correct: item["answer"] as? Int ?? -1,
+                             explanation: text(item["feedback"]), key: key, showReview: answers[key] != nil, level: level, source: "Exam preparation · \(skill.capitalized)", queueIncorrect: true, answers: $answers, palette: palette)
+            }
+            if skill == "writing" {
+                ForEach(strings(item["points"]), id: \.self) { Text("• \($0)") }
+                Text("Your answer").font(.callout.weight(.medium))
+                TextEditor(text: Binding(get: { drafts[key] ?? "" }, set: { drafts[key] = $0 })).frame(minHeight: 120).scrollContentBackground(.hidden).padding(8).background(palette.surfaceSubtle).examFocus(palette).accessibilityLabel("Your answer for \(skill) task \(index + 1)")
+                Text("Your draft is saved on this Mac.").font(.caption).foregroundStyle(palette.inkSecondary)
+            }
+            if skill == "speaking" {
+                ForEach(strings(item["starters"]), id: \.self) { Text($0).foregroundStyle(palette.inkSecondary) }
+            }
+            if !text(item["model"]).isEmpty {
+                DisclosureGroup("Possible answer and self-check") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(text(item["model"])).textSelection(.enabled)
+                        ForEach(strings(item["checklist"]), id: \.self) { Text("• \($0)") }
+                        if skill == "speaking" { ExamAudioControls(clip: text(item["model"]), palette: palette, speak: speak) }
+                        Text("For self-review; not an automatic exam score.").font(.caption).foregroundStyle(palette.inkSecondary)
+                    }.padding(.top, 8)
+                }
+            }
+        }.modifier(ExamSection(palette: palette))
+    }
+    @ViewBuilder private func workshopItem(_ item: Object, index: Int) -> some View {
+        let questions = item["qs"] as? [[Any]] ?? []
+        VStack(alignment: .leading, spacing: 10) {
+            Text(text(item["title"])).font(.system(size: 18, design: .serif))
+            Text(text(item["context"])).foregroundStyle(palette.inkSecondary)
+            ExamAudioControls(clip: text(item["audio"]), palette: palette, speak: speak)
+            DisclosureGroup("Transcript and translation") {
+                VStack(alignment: .leading, spacing: 8) { Text(text(item["audio"])); Text(text(item["translation"])); Text(text(item["words"])) }.padding(.top, 8)
+            }
+            ForEach(questions.indices, id: \.self) { qi in
+                let q = questions[qi]
+                if q.count >= 4 {
+                    let key = "workshop-\(level)-\(text(item["id"]))-\(qi)"
+                    ExamQuestion(question: text(q[0]), reviewContext: text(item["audio"]), options: strings(q[1]), correct: q[2] as? Int ?? -1, explanation: text(q[3]), key: key, showReview: answers[key] != nil, level: level, source: "Listening workshop", queueIncorrect: true, answers: $answers, palette: palette)
+                }
+            }
+        }.modifier(ExamSection(palette: palette))
+    }
+}
+
+struct MockExamsView: View {
+    let data: Data
+    @Binding var level: String
+    @Binding var answers: [String: Int]
+    @Binding var drafts: [String: String]
+    @Binding var timers: [String: ExamTimer]
+    let palette: StudioPalette
+    let speak: (String) -> Void
+    @EnvironmentObject private var store: StudyStore
+    @State private var paper = 1
+    @State private var skill = "listening"
+    @State private var reviewed = false
+    private let skills = ["listening", "reading", "writing", "speaking"]
+    private var root: Object { contentObject(data) }
+    private var mockGroups: [Object] { objects(object(object(root[paper == 1 ? "mock" : "mock2"])[level])[skill]) }
+    private var tasks: [[String]] { object(root[skill + (paper == 1 ? "" : "2")])[level] as? [[String]] ?? [] }
+    private var timerKey: String { "\(paper)-\(level)-\(skill)" }
+    private var duration: TimeInterval {
+        let minutes = level == "A1" ? ["listening": 20, "reading": 25, "writing": 20, "speaking": 15] : ["listening": 30, "reading": 30, "writing": 30, "speaking": 15]
+        return TimeInterval((minutes[skill] ?? 20) * 60)
+    }
+    private var timer: ExamTimer { timers[timerKey] ?? ExamTimer(remaining: duration) }
+    private func questionKey(_ group: Int, _ index: Int) -> String { "mock-\(paper)-\(level)-\(skill)-\(group)-\(index)" }
+    private var summary: String {
+        var correct = 0, total = 0, unanswered = 0
+        for (gi, group) in mockGroups.enumerated() {
+            for (qi, q) in (group["qs"] as? [[Any]] ?? []).enumerated() where q.count >= 4 {
+                total += 1
+                guard let value = answers[questionKey(gi, qi)] else { unanswered += 1; continue }
+                if value == (q[q.count - 2] as? Int) { correct += 1 }
+            }
+        }
+        return "\(correct) correct · \(total - correct - unanswered) to review · \(unanswered) unanswered, out of \(total). Practice feedback, not an official score."
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 15) {
+                ExamHeader(eyebrow: "Independent practice · \(level)", title: "Mock exams", description: "Two papers at each level, with separate answers, drafts and timers.", palette: palette)
+                HStack(spacing: 10) {
+                    ExamSegments(title: "Level", options: [("A1", "A1"), ("A2", "A2")], selected: Binding(get: { level }, set: { reviewed = false; level = $0 }), palette: palette)
+                    ExamSegments(title: "Paper", options: [(1, "Paper 1"), (2, "Paper 2")], selected: Binding(get: { paper }, set: { reviewed = false; paper = $0 }), palette: palette)
+                    ExamSegments(title: "Skill", options: skills.map { ($0, $0.capitalized) }, selected: Binding(get: { skill }, set: { reviewed = false; skill = $0 }), palette: palette)
+                    Spacer(minLength: 0)
+                }
+            }.padding(.horizontal, 28).padding(.top, 26).padding(.bottom, 18)
+            Rectangle().fill(palette.hairline).frame(height: 0.75)
+            ScrollView(showsIndicators: false) {
+              VStack(alignment: .leading, spacing: 12) {
+                Text("Original practice, not an official test or score. Speech is synthetic; writing and speaking are self-reviewed.")
+                    .font(.system(size: 11, design: .serif)).italic().foregroundStyle(palette.inkSecondary)
+                HStack(spacing: 12) {
+                    ExamTimerReadout(timer: timer, palette: palette)
+                    Button(timer.end == nil ? "Start" : "Pause") {
+                        var next = timer
+                        if next.end != nil { next.remaining = next.seconds(); next.end = nil }
+                        else if next.remaining > 0 { next.end = Date().addingTimeInterval(next.remaining) }
+                        timers[timerKey] = next
+                    }.buttonStyle(ExamActionStyle(palette: palette)).disabled(timer.end == nil && timer.seconds() <= 0).examFocus(palette)
+                    Button("Reset") { timers[timerKey] = ExamTimer(remaining: duration) }.buttonStyle(ExamActionStyle(palette: palette)).examFocus(palette)
+                    if timer.seconds() <= 0 { Text("Time is up. You can still review your work.").font(.callout).foregroundStyle(palette.inkSecondary) }
+                }.task(id: ExamTimerTaskID(key: timerKey, end: timer.end)) {
+                    let activeKey = timerKey
+                    guard let end = timer.end else { return }
+                    let delay = max(0, end.timeIntervalSinceNow)
+                    do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                    guard !Task.isCancelled, let saved = timers[activeKey], saved.end == end else { return }
+                    timers[activeKey] = ExamTimer(remaining: 0)
+                }
+                if skill == "reading" || skill == "listening" {
+                    if reviewed { Text(summary).foregroundStyle(palette.inkSecondary).font(.callout) }
+                    ForEach(mockGroups.indices, id: \.self) { index in groupView(mockGroups[index], index: index) }
+                    Button("Review answers") { reviewAnswers() }.buttonStyle(ExamActionStyle(palette: palette)).examFocus(palette)
+                    if reviewed { Text(summary).foregroundStyle(palette.inkSecondary).font(.callout).accessibilityAddTraits(.updatesFrequently) }
+                } else {
+                    ForEach(tasks.indices, id: \.self) { index in taskView(tasks[index], index: index) }
+                }
+                HStack {
+                    Link("Official A1 sample", destination: URL(string: "https://www.goethe.de/en/spr/prf/ueb/pa1.html")!)
+                    Link("Official A2 sample", destination: URL(string: "https://www.goethe.de/en/spr/prf/ueb/pa2.html")!)
+                }.font(.callout)
+              }.font(.system(size: 13)).foregroundStyle(palette.inkPrimary)
+               .padding(.horizontal, 28).padding(.vertical, 18).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }.onChange(of: timerKey) { _, _ in reviewed = false }
+    }
+    /// Do not reveal or queue mistakes during an unfinished mock. Once the learner
+    /// requests review, add wrong answered questions to the personal review queue.
+    private func reviewAnswers() {
+        reviewed = true
+        for (gi, group) in mockGroups.enumerated() {
+            for (qi, q) in (group["qs"] as? [[Any]] ?? []).enumerated() where q.count >= 4 {
+                let key = questionKey(gi, qi)
+                let options = q[1..<(q.count - 2)].compactMap { $0 as? String }
+                guard let selected = answers[key], let correct = q[q.count - 2] as? Int,
+                      options.indices.contains(correct), selected != correct else { continue }
+                let context = skill == "listening" ? text(group["audio"]) : text(group["text"])
+                let prompt = context.isEmpty ? text(q[0]) : "\(context)\n\n\(text(q[0]))"
+                store.recordAnswer(id: key, selected: selected, correct: correct, prompt: prompt,
+                                   options: options, explanation: text(q.last), level: level,
+                                   source: "Mock paper \(paper) · \(skill.capitalized)")
+            }
+        }
+    }
+    @ViewBuilder private func groupView(_ group: Object, index: Int) -> some View {
+        let questions = group["qs"] as? [[Any]] ?? []
+        VStack(alignment: .leading, spacing: 10) {
+            Text(text(group["title"])).font(.system(size: 18, design: .serif))
+            if skill == "listening" {
+                ExamAudioControls(clip: text(group["audio"]), palette: palette, speak: speak)
+                DisclosureGroup("Transcript") { Text(text(group["audio"])).textSelection(.enabled) }
+            } else { Text(text(group["text"])).textSelection(.enabled) }
+            ForEach(questions.indices, id: \.self) { qi in
+                let q = questions[qi]
+                if q.count >= 4 {
+                    ExamQuestion(question: text(q[0]), reviewContext: skill == "listening" ? text(group["audio"]) : text(group["text"]), options: q[1..<(q.count - 2)].compactMap { $0 as? String }, correct: q[q.count - 2] as? Int ?? -1,
+                                 explanation: text(q.last), key: questionKey(index, qi), showReview: reviewed, level: level, source: "Mock paper \(paper) · \(skill.capitalized)", queueIncorrect: reviewed, answers: $answers, palette: palette)
+                }
+            }
+        }.modifier(ExamSection(palette: palette))
+    }
+    @ViewBuilder private func taskView(_ task: [String], index: Int) -> some View {
+        let key = "mock-\(paper)-\(level)-\(skill)-\(index)"
+        if task.count >= 2 {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(task[0]).font(.system(size: 18, design: .serif))
+                Text(task[1])
+                if skill == "writing" {
+                    Text("Your answer").font(.callout.weight(.medium))
+                    TextEditor(text: Binding(get: { drafts[key] ?? "" }, set: { drafts[key] = $0 })).frame(minHeight: 120).scrollContentBackground(.hidden).padding(8).background(palette.surfaceSubtle).examFocus(palette).accessibilityLabel("Your answer for \(skill) task \(index + 1)")
+                    Text("Your draft is saved on this Mac.").font(.caption).foregroundStyle(palette.inkSecondary)
+                    if task.count > 2 { DisclosureGroup("Possible answer") { Text(task[2]).textSelection(.enabled) } }
+                }
+                Text("Self-check: cover the requested points and make yourself understood. A partner or teacher can give feedback; this is not an examiner's assessment.")
+                    .foregroundStyle(palette.inkSecondary).font(.callout)
+            }.modifier(ExamSection(palette: palette))
+        }
+    }
+}
+
+private struct ExamTimerTaskID: Hashable {
+    let key: String
+    let end: Date?
+}
+
+private struct ExamTimerReadout: View {
+    let timer: ExamTimer
+    let palette: StudioPalette
+    var body: some View {
+        Group {
+            if timer.end != nil {
+                TimelineView(.periodic(from: .now, by: 1)) { context in clock(timer.seconds(at: context.date)) }
+            } else { clock(timer.seconds()) }
+        }.frame(width: 72, alignment: .leading)
+    }
+    private func clock(_ seconds: TimeInterval) -> some View {
+        let count = Int(ceil(seconds))
+        return Text(String(format: "%02d:%02d", count / 60, count % 60)).monospacedDigit().font(.system(size: 16, design: .monospaced)).foregroundStyle(palette.inkPrimary)
+            .accessibilityLabel("Time remaining")
+            .accessibilityValue("\(count / 60) minutes, \(count % 60) seconds")
+    }
+}
